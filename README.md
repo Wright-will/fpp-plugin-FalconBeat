@@ -28,6 +28,27 @@ the [FalconBeat](https://github.com/GraphicHealer/FalconBeat) stack.
   page's title/artist and off-air banner; the status page shows the live
   listener count.
 
+## Install this fork
+
+This is the WrightLites fork of
+[GraphicHealer/fpp-plugin-FalconBeat](https://github.com/GraphicHealer/fpp-plugin-FalconBeat)
+(MIT, upstream credit kept). It is not in FPP's public plugin list, so
+install it from its `pluginInfo.json` URL:
+
+1. FPP UI → Content Setup → Plugin Manager. If the upstream FalconBeat
+   plugin is installed, uninstall it first (both use the same folder name).
+2. Set the UI level to Advanced (Settings → UI) if the manual install box
+   isn't visible.
+3. Paste this URL into the plugin-info URL box and retrieve/install:
+   `https://raw.githubusercontent.com/Wright-will/fpp-plugin-FalconBeat/master/pluginInfo.json`
+4. Restart fppd when prompted.
+
+FPP installs the `master` branch; "Check for Updates" then pulls new
+commits merged there. To try an unmerged branch on the Pi instead, SSH in
+and run
+`cd /home/fpp/media/plugins/fpp-plugin-FalconBeat && git fetch origin && git checkout <branch>`,
+then restart fppd.
+
 ## Configure
 
 Input/Output Setup &rarr; FalconBeat. Enable it, then three fields:
