@@ -1003,6 +1003,18 @@ class FalconBeatDaemon:
         # OpenMediaOutput + output-pipeline start run before audio is
         # audible. The verify pass converges this to the real value.
         self._extra_gap = self.PREP_DELAY_S
+        # Learned media-callback -> audible-start latency. FPP 10 reports
+        # position 0 until its audio sink really starts (1-2 s on slow
+        # boards), so a 0 reading can't anchor a start; aim at where audio
+        # started the last times instead. Kept apart for the first track
+        # after idle (output stream must open) and for handoffs.
+        self._start_lag = {"first": self.PREP_DELAY_S,
+                           "handoff": self.PREP_DELAY_S}
+        # _extra_gap is only a guess until one handoff has been measured;
+        # an armed start built on the guess fires long before fppd's audio.
+        self._gap_measured = False
+        self._lag_measured = {"first": False, "handoff": False}
+        self._load_timing()
         self._tick = threading.Event()  # wake reconciler onto fast cadence
         self._last_play = None  # last PLAY sent, for the verify pass
         self._outages = set()   # log-once keys for down-server warnings
@@ -1287,6 +1299,16 @@ class FalconBeatDaemon:
             if not (adjacent or wrapped):
                 return
         name = self._queue[nxt_i]
+        boundary = time.time() + rem
+        if not self._gap_measured:
+            # No handoff measured yet: the gap is a guess, and an armed
+            # start built on it fires long before fppd's audio (real gap
+            # ~2.9 s on a BeagleBone vs the 0.45 s seed). Arm nothing —
+            # just remember the predicted boundary so the verify pass can
+            # measure entry end -> audio start on this handoff.
+            self._presched = {"media": name, "url": None,
+                              "t_local": boundary, "boundary": boundary}
+            return
         if name not in self._pushed:
             return  # lookahead hasn't delivered it — the event path copes
         off = float(self.cfg.get("syncOffsetMs") or 0) / 1000.0
@@ -1304,8 +1326,7 @@ class FalconBeatDaemon:
             # shift both sides of (T1 - pos_at) and cancel itself out.
             # Positive = more delay on the BeatSync side (pos-0 lands
             # off seconds after the predicted audio start).
-            t1_local = (time.time() + rem + self._extra_gap
-                        + self.SCHEDULE_GAP_S)
+            t1_local = boundary + self._extra_gap + self.SCHEDULE_GAP_S
             pos_at = self.SCHEDULE_GAP_S - off
             if pos_at < 0.0:
                 # Offset beyond the gap buffer: pos-0 falls AFTER T1 —
@@ -1319,6 +1340,7 @@ class FalconBeatDaemon:
                 + (t1_local - time.time()) * 1000.0)
             self._presched = {
                 "media": name, "url": url, "t_local": t1_local,
+                "boundary": boundary,
             }
             LOG.info("pre-scheduled %s (fires in %.1fs)",
                      name, t1_local - time.time())
@@ -1345,7 +1367,25 @@ class FalconBeatDaemon:
     # Estimated fppd PreparePlay → audio-start latency anchoring T2.
     PREP_DELAY_S = 0.45
     VERIFY_DELAY_S = 0.9
-    VERIFY_ERR_S = 0.30
+    # Once fppd's clock runs the error is measured, not estimated. Start
+    # latency varies ~±0.25 s song to song on slow boards, and a 0.25 s
+    # miss is audible against FM — correct anything beyond this.
+    VERIFY_ERR_S = 0.12
+    # Position below this = fppd's audio hasn't started; "not yet", never
+    # "starting now".
+    MEDIA_CLOCK_MIN_S = 0.05
+    VERIFY_RECHECK_S = 0.1
+    VERIFY_MAX_WAIT_S = 6.0
+    START_LAG_MAX_S = 4.0
+    EXTRA_GAP_MAX_S = 5.0
+    # Lookahead upload waits this long into a track: on a single-core
+    # board a big upload at the instant fppd opens the track stalled its
+    # start and made the FPP audio stutter.
+    PUSH_AHEAD_DELAY_S = 5.0
+    # Learned timing survives restarts (plugindata/timing.json) so the
+    # first songs after an FPP reboot don't each need an audible fix.
+    TIMING_PATH = os.path.join(DATADIR, "timing.json")
+    TIMING_VERSION = 1
 
     def _reconcile_loop(self):
         while not self._shutdown.is_set():
@@ -1641,7 +1681,9 @@ class FalconBeatDaemon:
         # transition, and anchoring T2 to it cuts the outgoing tail early
         # and makes _verify_start rewind the head audibly. Keep the armed
         # PLAY instead.
-        armed = presched and presched["media"] == media_name and \
+        # (A url-less presched is only a boundary marker — nothing armed.)
+        armed = presched and presched["url"] and \
+            presched["media"] == media_name and \
             presched["t_local"] > t_sample + 0.05
         if armed:
             t2_local = presched["t_local"]
@@ -1657,9 +1699,20 @@ class FalconBeatDaemon:
             }
         else:
             probe = 0.077 if session.execat_supported is None else 0.0
+            # FPP 10 holds the position at 0 until its audio sink has
+            # really started (1-2 s after this callback on slow boards).
+            # A 0 reading means "not yet", so don't extrapolate from it:
+            # aim pos-0 at where audio started the last times.
+            clock_idle = pos < self.MEDIA_CLOCK_MIN_S
+            lag_key = "first" if old_source is None else "handoff"
+            if clock_idle:
+                prep = self._start_lag[lag_key]
+                audio_start = t_ev + prep
+            else:
+                prep = self.PREP_DELAY_S
+                audio_start = t_sample - pos  # running clock: measured
             if session.execat_supported is not False:
-                t2_local = max(t_ev + self.PREP_DELAY_S + probe,
-                               t_sample + 0.05)
+                t2_local = max(t_ev + prep + probe, t_sample + 0.05)
             else:
                 t2_local = t_sample + delay
             # syncOffsetMs shifts the POSITION only — the same offset in
@@ -1667,7 +1720,7 @@ class FalconBeatDaemon:
             # made the knob a no-op. Positive = more delay on the
             # BeatSync side: subtract it so device pos-0 lands off
             # seconds after fppd's.
-            target = pos + (t2_local - t_sample) - off
+            target = (t2_local - audio_start) - off
             if target < 0.0 and session.execat_supported is not False:
                 # pos-0 lands after the execute instant — push T2 out
                 # rather than ship a negative trackTimeSeconds (the
@@ -1683,7 +1736,8 @@ class FalconBeatDaemon:
             # A still-pending pre-schedule gets killed outright — the client
             # would supersede it at T2 anyway, but for a mid-list skip T2 can
             # land after its armed start and leave an audible blip.
-            if presched and presched["url"] != url and \
+            if presched and presched["url"] and \
+                    presched["url"] != url and \
                     presched["t_local"] > time.time():
                 try:
                     session.send_pause(
@@ -1691,10 +1745,16 @@ class FalconBeatDaemon:
                         session.server_now_ms() + delay * 1000.0)
                 except Exception as e:
                     LOG.warning("cancel of pre-scheduled PLAY failed: %s", e)
-            # Cut the previous track at the same instant the new one starts.
+            # Cut the previous track when fppd went quiet — around the
+            # callback — not at the (possibly later) learned start of the
+            # new one.
             if old_source and old_source != url:
+                cut_local = max(min(t2_local, t_ev + self.PREP_DELAY_S),
+                                time.time() + 0.05)
+                cut_at = session.server_now_ms() + \
+                    (cut_local - time.time()) * 1000.0
                 try:
-                    session.send_pause(old_source, 0.0, exec_at)
+                    session.send_pause(old_source, 0.0, cut_at)
                 except Exception as e:
                     LOG.warning("pre-play PAUSE of old source failed: %s", e)
             echo = session.send_play(url, target, exec_at)
@@ -1703,7 +1763,13 @@ class FalconBeatDaemon:
             self._last_play = {
                 "media": media_name, "url": url, "t2": t2_local,
                 "target": target, "off": off,
+                "t_ev": t_ev, "lag_key": lag_key, "clock_idle": clock_idle,
             }
+        self._last_play["t_sent"] = time.time()
+        if presched and presched["media"] == media_name:
+            # Predicted end of the previous entry — the verify pass
+            # measures entry end -> audio start from it.
+            self._last_play["boundary"] = presched.get("boundary")
         # Post-hoc check: ~0.9s later, compare where devices were told to
         # be against where fppd actually is; correct large misses once.
         vt = threading.Timer(
@@ -1720,11 +1786,15 @@ class FalconBeatDaemon:
         else:
             if media_name in self._queue:
                 self._queue_idx = self._queue.index(media_name)
-        # Upload+register the next entry while this one plays.
+        # Upload+register the next entry while this one plays — but not at
+        # this instant, while fppd is opening the track (see
+        # PUSH_AHEAD_DELAY_S).
         if self._queue:
-            threading.Thread(
-                target=self._push_ahead, args=(self._queue_idx,), daemon=True
-            ).start()
+            pt = threading.Timer(
+                self.PUSH_AHEAD_DELAY_S, self._push_ahead,
+                args=(self._queue_idx, media_name))
+            pt.daemon = True
+            pt.start()
         # Keep only {current, next} in the room — late joiners preload just
         # the lookahead window, and skipped entries (cursor jumped past
         # them) get evicted along with played ones.
@@ -1762,6 +1832,56 @@ class FalconBeatDaemon:
     # was off enough to hear, so send ONE corrective pos-anchored PLAY and
     # log a Sync Offset hint.
 
+    def _load_timing(self):
+        """Restore learned start latencies / handoff gap. Out-of-range or
+        unreadable values are ignored (the defaults re-learn in a song or
+        two, with one audible correction each)."""
+        try:
+            with open(self.TIMING_PATH, "r") as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(doc, dict) or \
+                doc.get("version") != self.TIMING_VERSION:
+            return
+
+        def ok(v, hi):
+            return isinstance(v, (int, float)) and 0.0 < v <= hi
+
+        for key in ("first", "handoff"):
+            v = (doc.get("startLag") or {}).get(key)
+            if ok(v, self.START_LAG_MAX_S):
+                self._start_lag[key] = max(self.PREP_DELAY_S, float(v))
+                self._lag_measured[key] = True
+        gap = doc.get("extraGap")
+        if doc.get("gapMeasured") and ok(gap, self.EXTRA_GAP_MAX_S):
+            self._extra_gap = float(gap)
+            self._gap_measured = True
+        LOG.info("restored learned timing: start lag first %.2fs / "
+                 "handoff %.2fs, handoff gap %s",
+                 self._start_lag["first"], self._start_lag["handoff"],
+                 "%.2fs" % self._extra_gap if self._gap_measured
+                 else "not measured")
+
+    def _save_timing(self):
+        doc = {
+            "version": self.TIMING_VERSION,
+            "startLag": {k: round(v, 3) for k, v in self._start_lag.items()},
+            "extraGap": round(self._extra_gap, 3),
+            "gapMeasured": self._gap_measured,
+        }
+        if doc == getattr(self, "_timing_saved", None):
+            return  # unchanged — spare the SD card
+        try:
+            os.makedirs(DATADIR, exist_ok=True)
+            tmp = self.TIMING_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(doc, f)
+            os.replace(tmp, self.TIMING_PATH)
+            self._timing_saved = doc
+        except OSError as e:
+            LOG.warning("timing save failed: %s", e)
+
     def _verify_start(self, media_name):
         lp = self._last_play
         if not lp or lp["media"] != media_name:
@@ -1772,41 +1892,87 @@ class FalconBeatDaemon:
             session = self.session
         if session is None or not session._connected.is_set():
             return
+        t_q = time.time()
         pos2, playing = fpp_position_seconds()
         now = time.time()
+        t_pos = (t_q + now) / 2.0  # the instant pos2 describes
         if lp["t2"] > now:
             # A kept pre-scheduled start hasn't fired yet — nothing to
             # verify until it does; check again just after.
             delay = lp["t2"] - now + 0.5
             if delay <= 6.0:
-                vt = threading.Timer(
-                    delay, self._verify_start, args=(media_name,))
-                vt.daemon = True
-                vt.start()
+                self._verify_later(media_name, delay)
             return
+        if not playing:
+            return
+        if pos2 < self.MEDIA_CLOCK_MIN_S:
+            # fppd's audio has not started yet (FPP 10 reports 0 until the
+            # sink is running). Correcting now would start devices at this
+            # instant while fppd is still silent — they'd run early by
+            # whatever its start still takes. Look again shortly.
+            if now - lp.get("t_sent", now) < self.VERIFY_MAX_WAIT_S:
+                self._verify_later(media_name, self.VERIFY_RECHECK_S)
+            else:
+                LOG.warning("media clock of %s never started — start "
+                            "left unverified", media_name)
+            return
+        audio_start = t_pos - pos2  # when fppd's audio actually began
+        learned = False
+        if lp.get("boundary") and not lp.get("gap_done"):
+            # Measured on every handoff, whether or not an armed start
+            # stood: previous entry's end -> fppd's audio start. (Learning
+            # only from starts that stood never converged when the guess
+            # was too short — those were always superseded.)
+            lp["gap_done"] = True
+            gap = audio_start - lp["boundary"]
+            if 0.0 < gap <= self.EXTRA_GAP_MAX_S:
+                self._extra_gap = gap if not self._gap_measured else \
+                    0.5 * self._extra_gap + 0.5 * gap
+                self._gap_measured = True
+                learned = True
+                LOG.info("entry end -> audio start took %.2fs "
+                         "(gap estimate now %.2fs)", gap, self._extra_gap)
+        if lp.get("clock_idle") and "t_ev" in lp and \
+                not lp.get("lag_done"):
+            lp["lag_done"] = True
+            lag = audio_start - lp["t_ev"]
+            key = lp.get("lag_key", "handoff")
+            if 0.0 < lag <= self.START_LAG_MAX_S:
+                # First measurement replaces the seed outright; later
+                # ones average in (song-to-song jitter).
+                est = lag if not self._lag_measured[key] else \
+                    0.5 * self._start_lag[key] + 0.5 * lag
+                self._start_lag[key] = max(self.PREP_DELAY_S, est)
+                self._lag_measured[key] = True
+                learned = True
+                LOG.info("audio started %.2fs after the media event "
+                         "(%s estimate now %.2fs)", lag,
+                         "first-track" if key == "first" else "handoff",
+                         self._start_lag[key])
+        if learned:
+            self._save_timing()
         # Where devices are, extrapolated: pos at T2 + elapsed since T2.
-        device_pos = lp["target"] + (now - lp["t2"])
+        device_pos = lp["target"] + (t_pos - lp["t2"])
         # Undo the user's intended shift — syncOffsetMs lives in the
         # position (subtracting it), so device_pos carries -off. Without
         # this a deliberate offset reads as anchor error: it would trip
-        # the corrective PLAY and get learned into _extra_gap, silently
-        # cancelling the knob.
+        # the corrective PLAY and get learned, silently cancelling the
+        # knob.
         err = device_pos - pos2 + lp.get("off", 0.0)  # >0: devices ahead
-        if not playing:
-            return
         if abs(err) <= self.VERIFY_ERR_S:
             LOG.info("start verified: devices %+dms vs fppd", int(err * 1000))
             return
-        if lp.get("armed"):
-            # err is now purely the real entry-end -> audio-start gap
-            # minus our estimate. Converge halfway so subsequent
-            # pre-scheduled starts land closer.
-            self._extra_gap = min(2.5, max(
+        if lp.get("armed") and not lp.get("boundary"):
+            # No measured boundary (shouldn't happen for armed starts now,
+            # kept for safety): converge the gap from the error instead.
+            self._extra_gap = min(self.EXTRA_GAP_MAX_S, max(
                 0.0, self._extra_gap + err * 0.5))
             LOG.info("boundary->audio gap estimate now %.2fs",
                      self._extra_gap)
         delay = session.expected_delay_s()
-        target2 = pos2 + delay - lp["off"]
+        # Running clock: devices land exactly where fppd will be at
+        # now + delay (minus the user's offset).
+        target2 = pos2 + (now + delay - t_pos) - lp["off"]
         t2v = delay
         if target2 < 0.0 and session.execat_supported is not False:
             t2v -= target2
@@ -1822,6 +1988,11 @@ class FalconBeatDaemon:
         except Exception as e:
             LOG.warning("verify correction failed: %s", e)
 
+    def _verify_later(self, media_name, delay):
+        vt = threading.Timer(delay, self._verify_start, args=(media_name,))
+        vt.daemon = True
+        vt.start()
+
     def pause(self):
         with self._pb_lock:
             self._pause()
@@ -1833,7 +2004,8 @@ class FalconBeatDaemon:
             session = self.session
         if session is None:
             return
-        if presched and presched["t_local"] > time.time():
+        if presched and presched["url"] and \
+                presched["t_local"] > time.time():
             # A pre-scheduled PLAY is pending on devices — land a PAUSE
             # just before its start time so the pending node is silenced
             # instead of firing into the stop/gap.
@@ -2126,13 +2298,15 @@ class FalconBeatDaemon:
                 else:
                     self._in_flight.pop(media_name, None)
 
-    def _push_ahead(self, idx):
+    def _push_ahead(self, idx, for_media=None):
         """Ensure the playlist entry after queue position idx is uploaded +
         registered — devices then download it while the current track plays,
         so the next PLAY's device download isn't racing the schedule
         delay."""
         if not self._playlist_active or self._shutdown.is_set():
             return
+        if for_media is not None and for_media != self._current_media:
+            return  # the playlist moved on while we waited
         nxt = idx + 1
         if nxt >= len(self._queue):
             nxt = 0 if self._wrap_next else -1
