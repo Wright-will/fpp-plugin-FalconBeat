@@ -22,6 +22,7 @@ shared across plugins, so we deliberately keep zero dependencies.
 """
 
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -981,6 +982,12 @@ class FalconBeatDaemon:
         self._push_lock = threading.Lock()
         self._reg_lock = threading.Lock()  # serialize register_source checks
         self._pushing = {}  # media_name -> threading.Event (set when done)
+        # media_name -> count of callers between "upload/register started"
+        # and "it is the current source". _connect()'s stale sweep keeps
+        # these: a fresh upload is neither current nor queue-next yet (a
+        # Remote Falcon request, a sequence started on its own) and was
+        # being deleted between its PUT and its registration.
+        self._in_flight = {}
         self._push_errors = {}  # media_name -> last push failure (for waiters)
         self._state_lock = threading.Lock()
         self._np_doc = None  # last nowplaying doc pushed to ingest
@@ -1046,11 +1053,10 @@ class FalconBeatDaemon:
             keep = set()
             if self._current_source:
                 keep.add(self._current_source)
-            nxt_i = self._queue_next_idx()
-            if nxt_i >= 0:
-                nxt_url = self._pushed.get(self._queue[nxt_i])
-                if nxt_url:
-                    keep.add(nxt_url)
+            for name in self._window_names() | self._in_flight_names():
+                url = self._pushed.get(name)
+                if url:
+                    keep.add(url)
             stale = []
             with self._reg_lock:
                 for name, url in list(self._pushed.items()):
@@ -1513,6 +1519,10 @@ class FalconBeatDaemon:
     def ensure_source(self, media_name):
         """Make sure media_name is uploaded to ingest AND registered on the
         room. Returns the public audioSource URL."""
+        with self._hold(media_name):
+            return self._ensure_source(media_name)
+
+    def _ensure_source(self, media_name):
         url = self._pushed.get(media_name)
         if url and url in self._registered:
             return url
@@ -1581,7 +1591,10 @@ class FalconBeatDaemon:
         return url
 
     def play(self, media_name, data=None, event_ts=None):
-        with self._pb_lock:
+        # The hold spans ensure_source() AND the moment _play() makes the
+        # track current — a sweep in between would otherwise still see it
+        # as neither current nor next.
+        with self._pb_lock, self._hold(media_name):
             self._play(media_name, data, event_ts)
 
     def _play(self, media_name, data=None, event_ts=None):
@@ -1715,7 +1728,8 @@ class FalconBeatDaemon:
         # Keep only {current, next} in the room — late joiners preload just
         # the lookahead window, and skipped entries (cursor jumped past
         # them) get evicted along with played ones.
-        keep_names = {media_name}
+        # Uploads another thread is still registering are not stale either.
+        keep_names = {media_name} | self._in_flight_names()
         nxt_i = self._queue_next_idx()
         if nxt_i >= 0:
             keep_names.add(self._queue[nxt_i])
@@ -2075,6 +2089,42 @@ class FalconBeatDaemon:
         if i < len(self._queue):
             return i
         return 0 if self._wrap_next else -1
+
+    def _window_names(self):
+        """Queue media names that belong in the room besides the current
+        source: the entry after the cursor, or — before the first PLAY of
+        a playlist (cursor still -1) — the start window, entries 0 and 1,
+        which _push_start_window uploads together."""
+        if not self._queue:
+            return set()
+        if self._queue_idx < 0:
+            return set(self._queue[:2])
+        nxt_i = self._queue_next_idx()
+        return {self._queue[nxt_i]} if nxt_i >= 0 else set()
+
+    def _in_flight_names(self):
+        with self._push_lock:
+            return set(self._in_flight)
+
+    @contextlib.contextmanager
+    def _hold(self, media_name):
+        """Context manager: keep media_name out of _connect()'s stale sweep
+        while a caller is uploading/registering/starting it. Counted, so
+        nested and concurrent holders (pre-push thread + media event) are
+        safe. _push_lock is only held briefly, never together with
+        _connect_lock or _reg_lock, so lock order is unchanged."""
+        with self._push_lock:
+            self._in_flight[media_name] = \
+                self._in_flight.get(media_name, 0) + 1
+        try:
+            yield
+        finally:
+            with self._push_lock:
+                left = self._in_flight.get(media_name, 1) - 1
+                if left > 0:
+                    self._in_flight[media_name] = left
+                else:
+                    self._in_flight.pop(media_name, None)
 
     def _push_ahead(self, idx):
         """Ensure the playlist entry after queue position idx is uploaded +

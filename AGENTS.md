@@ -137,7 +137,13 @@ writes — never a query string (proxy access logs would capture it).
   eligible for `_connect()`'s re-register recovery (which re-registers
   ONLY the {current, next} keep-set and evicts any other `_pushed`
   entry). A failed ingest file-DELETE goes to `_pending_file_dels` and
-  retries on the next eviction.
+  retries on the next eviction. The keep-set also holds every name in
+  `_in_flight` (`_hold()`: held by `ensure_source()` and by `play()` until
+  the track is current) and, while the cursor is still -1, the start
+  window `queue[0:2]` (`_window_names()`). Without that, a fresh upload
+  that is neither current nor next (Remote Falcon request, sequence
+  started on its own) was DELETE'd between its PUT and its registration
+  (upstream issue #1).
   `query_next` fires when the current entry finishes (its `Item` is the
   finished index): it lazy-fetches the queue if start missed us, then
   pushes `queue[cursor+1]` — the true next entry.
@@ -208,6 +214,9 @@ writes — never a query string (proxy access logs would capture it).
 ```bash
 # Compile check
 python -m py_compile falconbeatd.py callbacks.py
+
+# Simulated harness (stdlib unittest, no network) — see TESTING.md
+python -m unittest discover -s tests -v
 
 # Fake-stack integration test (works on Windows too — control channel falls
 # back from unix socket to a localhost TCP port written to falconbeatd.port).
