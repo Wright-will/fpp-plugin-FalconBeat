@@ -170,6 +170,29 @@ writes — never a query string (proxy access logs would capture it).
   core's own test in Playlist.cpp) the last entry's "next" is `queue[0]` —
   pushed, kept in the room, and advertised as nowplaying `next`.
   ensure_source stays the on-demand fallback for manual plays.
+- Playlist mirror (`mirrorPlaylists`, newline list saved via the
+  content.php picker; `mirrorMaxKBps`): songs of the picked playlists are
+  uploaded to ingest ahead of time and kept there — the ROOM still only
+  holds {current, next}, mirroring only pre-places FILES. Manifest
+  `plugindata/.../mirror.json`: name → {url, stored, src_size, src_mtime
+  (ns), up_size}. `_mirror_loop` checks on daemon start, every playlist
+  start (upcoming queue first), a picker change, a Sync-now request file
+  (`mirror.request`, polled by the reconcile tick) and every 15 min. A
+  song is current when the local file's size+mtime match the manifest AND
+  `HEAD /media/<stored>` returns 200 at `up_size` (no server change
+  needed; Caddy serves HEAD). `ensure_source()` uses a current mirrored
+  copy (register only, no PUT) — it re-checks stat+HEAD, so a song edited
+  or lost on the server since the last check uploads on demand as before.
+  Eviction/stop still DELETE_AUDIO_SOURCES but skip the ingest file DELETE
+  for mirrored files; unpicked songs are deleted on the next check, but
+  never when a picked playlist couldn't be read. Mirror uploads share
+  `_pushing` with ensure_source (never two PUTs of one file), wait out
+  the first `PUSH_AHEAD_DELAY_S` of a track during a show, and stream
+  through `ThrottledReader` capped at `mirrorMaxKBps` while a show plays —
+  a song start that needs the file adds it to `_urgent`, which lifts the
+  cap mid-upload. Caveat: Caddy serves /media/* as immutable for 1h, so
+  behind Cloudflare a re-uploaded SAME-NAME file can reach listeners up
+  to an hour late (server-side fix: versioned names or a shorter cache).
 - Show metadata: plugin PUTs `{ingest}/config/show` (Bearer) whenever the
   rendered doc changes — FPP settings are the single source of truth (no
   web settings page on the server). `_show_doc()` builds it from the
@@ -258,4 +281,5 @@ plugin.* is used until the settings page migrates it. Daemon re-reads them
 per event — no restart needed. Plugin log:
 `logs/plugin-fpp-plugin-FalconBeat.log` (FPP rotates; keep exactly this name).
 Daemon runtime state: `plugindata/fpp-plugin-FalconBeat/{falconbeatd.sock,
-falconbeatd.pid,falconbeatd.lock,status.json,timing.json,audio/}`.
+falconbeatd.pid,falconbeatd.lock,status.json,timing.json,mirror.json,
+mirror.request,audio/}`.

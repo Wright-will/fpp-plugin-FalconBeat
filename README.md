@@ -65,6 +65,16 @@ Status &rarr; FalconBeat Status shows the live connection state.
 Want a gap between songs so devices can settle? Add a Pause entry to the
 playlist — FPP handles it natively.
 
+**Playlist mirror** (same page): tick the playlists whose songs should
+live on the server ahead of time — include your Remote Falcon request
+playlist. The plugin uploads them in the background (on start, at each
+playlist start, every 15 minutes, or when you press *Check / sync now*),
+re-uploads a song when its file changes or the server lost it, and keeps
+them there, so those songs start on phones without waiting for an upload.
+Songs from other playlists still upload as they start. During a show,
+background uploads skip the first seconds of each track and are capped
+by *Mirror upload cap* (Advanced). Progress shows on the Status page.
+
 **Show Info** (same page): name, tagline, hosted-by, schedule, location,
 description, links (`Label = URL`, one per line), and your public listener
 URL — the daemon pushes them to the server's `show.json` on every change and

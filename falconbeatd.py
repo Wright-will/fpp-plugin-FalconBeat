@@ -100,6 +100,12 @@ DEFAULTS = {
     # trackTimeSeconds). Positive = devices land further into the song —
     # raise it if the audio trails the lights, lower it if it runs ahead.
     "syncOffsetMs": "0",
+    # Playlists whose songs are kept on the server ahead of time (one name
+    # per line, stored with \n escapes). Empty = upload on demand only.
+    "mirrorPlaylists": "",
+    # Upload speed cap (KB/s) for background mirror uploads while a show is
+    # playing, so they can't starve fppd. 0 = no cap. Idle = never capped.
+    "mirrorMaxKBps": "1500",
 }
 
 _settings_cache = {}
@@ -350,6 +356,90 @@ def http_request(method, url, body=None, headers=None, timeout=15):
         req.add_header(k, v)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, r.read()
+
+
+def http_head(url, timeout=5):
+    """HEAD url -> (status, Content-Length or None). Never raises for an
+    HTTP error status (404 is an answer, not a failure)."""
+    req = urllib.request.Request(url, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            cl = r.headers.get("Content-Length")
+            return r.status, (int(cl) if cl and cl.isdigit() else None)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+def _module_http(method, url, body=None, headers=None, timeout=15):
+    # Late-bound so tests can swap http_request.
+    return http_request(method, url, body, headers, timeout)
+
+
+class ThrottledReader(object):
+    """File wrapper for streamed uploads: sleeps after each block so the
+    average rate stays at rate_fn() bytes/s (0/None = unthrottled). The
+    rate is re-read every block, so an upload can be un-throttled
+    mid-flight when a song suddenly needs it."""
+
+    BLOCK = 65536
+
+    def __init__(self, f, rate_fn):
+        self.f = f
+        self.rate_fn = rate_fn
+
+    def read(self, n=-1):
+        if n is None or n < 0 or n > self.BLOCK:
+            n = self.BLOCK
+        chunk = self.f.read(n)
+        rate = self.rate_fn()
+        if rate and chunk:
+            time.sleep(len(chunk) / float(rate))
+        return chunk
+
+
+def ingest_put(http, cfg, local_path, stored_name, rate_fn=None):
+    """PUT a file to ingest -> the path-only public URL devices fetch.
+    Streams from disk (Content-Length set) so upload memory doesn't scale
+    with file size; rate_fn throttles background uploads."""
+    quoted = urllib.parse.quote(stored_name)
+    f = open(local_path, "rb")
+    try:
+        status, resp = http(
+            "PUT",
+            "%s/media/%s" % (cfg["httpBase"], quoted),
+            body=ThrottledReader(f, rate_fn) if rate_fn else f,
+            headers={
+                "Authorization": "Bearer %s" % cfg["falconbeatToken"],
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(os.path.getsize(local_path)),
+            },
+            timeout=1800 if rate_fn else 120,
+        )
+    finally:
+        f.close()
+    if status >= 300:
+        raise RuntimeError("ingest PUT -> HTTP %d: %s" % (status, resp[:200]))
+    stored = stored_name
+    try:
+        stored = json.loads(resp).get("stored", stored_name)
+    except ValueError:
+        pass
+    # Path-only URL: the listener resolves "/media/..." against the page
+    # origin, so devices always fetch through the same ingress they
+    # arrived on — no public-base setting needed.
+    return "/media/%s" % urllib.parse.quote(stored)
+
+
+def mirror_playlists(cfg):
+    """Picked playlist names, in order, deduped. Stored one per line with
+    newlines escaped as \n (plugin.* is one setting per line)."""
+    out = []
+    raw = (cfg.get("mirrorPlaylists") or "").replace("\\n", "\n")
+    for line in raw.splitlines():
+        name = line.strip()
+        if name and name not in out:
+            out.append(name)
+    return out
 
 
 class FalconBeatSession:
@@ -703,37 +793,8 @@ class FalconBeatSession:
             )
 
     def push_file(self, local_path, stored_name):
-        """PUT file to ingest -> returns public URL devices will fetch.
-        Streams from disk (Content-Length set) so upload memory doesn't
-        scale with file size."""
-        ingest = self.cfg["httpBase"]
-        quoted = urllib.parse.quote(stored_name)
-        f = open(local_path, "rb")
-        try:
-            status, resp = self._http(
-                "PUT",
-                "%s/media/%s" % (ingest, quoted),
-                body=f,
-                headers={
-                    "Authorization": "Bearer %s" % self.cfg["falconbeatToken"],
-                    "Content-Type": "application/octet-stream",
-                    "Content-Length": str(os.path.getsize(local_path)),
-                },
-                timeout=120,
-            )
-        finally:
-            f.close()
-        if status >= 300:
-            raise RuntimeError("ingest PUT -> HTTP %d: %s" % (status, resp[:200]))
-        stored = stored_name
-        try:
-            stored = json.loads(resp).get("stored", stored_name)
-        except ValueError:
-            pass
-        # Path-only URL: the listener resolves "/media/..." against the
-        # page origin, so devices always fetch through the same ingress
-        # they arrived on — no public-base setting needed.
-        return "/media/%s" % urllib.parse.quote(stored)
+        """PUT file to ingest -> returns public URL devices will fetch."""
+        return ingest_put(self._http, self.cfg, local_path, stored_name)
 
 
 # --------------------------------------------------------------------------
@@ -1015,6 +1076,21 @@ class FalconBeatDaemon:
         self._gap_measured = False
         self._lag_measured = {"first": False, "handoff": False}
         self._load_timing()
+        # Playlist mirroring: songs of the picked playlists live on the
+        # server ahead of time, so a PLAY only has to register them.
+        # _mirror = media name -> {stored, url, src_size, src_mtime,
+        # up_size}, persisted in mirror.json. _mirror_want = names the
+        # picked playlists contain (seeded from the manifest until the
+        # first sync, so a restart can't delete mirrored files early).
+        self._mirror_lock = threading.Lock()
+        self._mirror = self._load_mirror()
+        self._mirror_want = set(self._mirror)
+        self._mirror_kick = threading.Event()
+        self._mirror_priority = []  # upcoming queue names: sync these first
+        self._mirror_status = None  # summary for status.json / the UI
+        self._mirror_cfg_sig = None
+        self._urgent = set()  # names a song start is waiting on
+        self._last_track_start = 0.0
         self._tick = threading.Event()  # wake reconciler onto fast cadence
         self._last_play = None  # last PLAY sent, for the verify pass
         self._outages = set()   # log-once keys for down-server warnings
@@ -1386,6 +1462,12 @@ class FalconBeatDaemon:
     # first songs after an FPP reboot don't each need an audible fix.
     TIMING_PATH = os.path.join(DATADIR, "timing.json")
     TIMING_VERSION = 1
+    # Mirror: full check on daemon start, every playlist start, settings
+    # change, "Sync now", and this often otherwise (cheap HEADs when
+    # nothing changed).
+    MIRROR_PERIOD_S = 900.0
+    MIRROR_PATH = os.path.join(DATADIR, "mirror.json")
+    MIRROR_REQUEST_PATH = os.path.join(DATADIR, "mirror.request")
 
     def _reconcile_loop(self):
         while not self._shutdown.is_set():
@@ -1411,6 +1493,7 @@ class FalconBeatDaemon:
                     self._registered.clear()
                     continue
                 self._push_show()
+                self._mirror_check_triggers()
                 st = fpp_status()
                 if not st:
                     continue
@@ -1579,11 +1662,23 @@ class FalconBeatDaemon:
                 else:
                     owner = False
             if not owner:
-                if not done.wait(120):
+                # Whoever holds it (lookahead or a background mirror
+                # upload) must finish at full speed now — a song needs it.
+                with self._push_lock:
+                    self._urgent.add(media_name)
+                try:
+                    finished = done.wait(120)
+                finally:
+                    with self._push_lock:
+                        self._urgent.discard(media_name)
+                if not finished:
                     raise TimeoutError(
                         "push of %s still in flight after 120s" % media_name
                     )
-                url = self._pushed.get(media_name)
+                url = self._pushed.get(media_name) or \
+                    self._mirror_url(media_name)
+                if url is not None:
+                    self._pushed[media_name] = url
                 if url is None:
                     raise RuntimeError(
                         "push of %s failed in another thread: %s"
@@ -1598,15 +1693,23 @@ class FalconBeatDaemon:
                             "media file %r not found under music/ or "
                             "videos/ (or path refused)" % media_name
                         )
-                    upload = self._video_audio(path) if sub == "videos" \
-                        else path
-                    LOG.info("pushing %s -> ingest", media_name)
-                    url = self._connect().push_file(
-                        upload, os.path.basename(upload)
-                    )
+                    url = self._mirror_url(media_name)
+                    if url:
+                        # Already on the server (mirrored, unchanged,
+                        # verified just now) — register only, no upload.
+                        LOG.info("using mirrored %s", url)
+                    else:
+                        upload = self._video_audio(path) \
+                            if sub == "videos" else path
+                        LOG.info("pushing %s -> ingest", media_name)
+                        url = self._connect().push_file(
+                            upload, os.path.basename(upload)
+                        )
+                        LOG.info("pushed: %s", url)
+                        if media_name in self._mirror_want:
+                            self._mirror_record(media_name, path, upload, url)
                     self._pushed[media_name] = url
                     self._push_errors.pop(media_name, None)
-                    LOG.info("pushed: %s", url)
                 except Exception as e:
                     self._push_errors[media_name] = e
                     raise
@@ -1642,6 +1745,7 @@ class FalconBeatDaemon:
             return
         self._playlist_active = True
         self._tick.set()  # reconcile may be parked in an idle wait
+        self._last_track_start = time.time()
         presched = self._presched
         self._presched = None  # any real event supersedes a pending schedule
         # Push now-playing first — the page can show the track even while
@@ -2034,6 +2138,246 @@ class FalconBeatDaemon:
         self._current_media = None
         self._set_nowplaying({"playing": False, "updatedAtMs": epoch_ms()})
 
+    # -- playlist mirroring -----------------------------------------------
+    # The picked playlists' songs are uploaded ahead of time and kept on
+    # the server, so their PLAY only registers a file that is already
+    # there. Checked on daemon start, every playlist start, a settings
+    # change, "Sync now", and every MIRROR_PERIOD_S. A song is re-uploaded
+    # when its local file changed (size/mtime) or the server no longer has
+    # it at the uploaded size (HEAD). Songs outside the picked playlists
+    # (and anything the check hasn't reached yet) still upload on demand.
+    # The room itself still only holds {current, next}: mirroring keeps
+    # FILES on the server, it doesn't make phones download every song.
+
+    def _load_mirror(self):
+        try:
+            with open(self.MIRROR_PATH, "r") as f:
+                doc = json.load(f)
+            recs = doc.get("files") if isinstance(doc, dict) else None
+            if isinstance(recs, dict):
+                return {n: r for n, r in recs.items()
+                        if isinstance(r, dict) and r.get("url")}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _save_mirror(self):
+        with self._mirror_lock:
+            doc = {"version": 1, "files": dict(self._mirror)}
+        try:
+            os.makedirs(DATADIR, exist_ok=True)
+            tmp = self.MIRROR_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(doc, f)
+            os.replace(tmp, self.MIRROR_PATH)
+        except OSError as e:
+            LOG.warning("mirror manifest save failed: %s", e)
+
+    def _mirror_record(self, name, src_path, upload_path, url):
+        st = os.stat(src_path)
+        rec = {
+            "url": url,
+            "stored": urllib.parse.unquote(url.rsplit("/", 1)[-1]),
+            "src_size": st.st_size,
+            "src_mtime": st.st_mtime_ns,
+            "up_size": os.path.getsize(upload_path),
+        }
+        with self._mirror_lock:
+            self._mirror[name] = rec
+        self._save_mirror()
+
+    def _mirror_kept_files(self):
+        with self._mirror_lock:
+            return {r["stored"] for n, r in self._mirror.items()
+                    if n in self._mirror_want}
+
+    def _mirror_fresh(self, name, path=None):
+        """Manifest record for name if the local file is unchanged since
+        it was uploaded, else None. Cheap: one stat."""
+        with self._mirror_lock:
+            rec = self._mirror.get(name)
+        if not rec:
+            return None
+        if path is None:
+            path, _sub = find_media_file(name)
+        if not path:
+            return None
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        if st.st_size != rec.get("src_size") or \
+                st.st_mtime_ns != rec.get("src_mtime"):
+            return None
+        return rec
+
+    def _mirror_on_server(self, rec):
+        """True when the server still has the uploaded file at its size
+        (one HEAD on the LAN edge)."""
+        try:
+            status, length = http_head(self.cfg["httpBase"] + rec["url"])
+        except Exception:
+            return False
+        return status == 200 and (length is None
+                                  or length == rec.get("up_size"))
+
+    def _mirror_url(self, name):
+        """URL of a mirrored copy that is current AND on the server, else
+        None (the caller then uploads as before)."""
+        if name not in self._mirror_want:
+            return None
+        rec = self._mirror_fresh(name)
+        if rec and self._mirror_on_server(rec):
+            return rec["url"]
+        return None
+
+    def _mirror_rate(self, name, cfg):
+        """Bytes/s cap for a background upload right now (0 = none)."""
+        if name in self._urgent or not self._playlist_active:
+            return 0
+        try:
+            kbps = float(cfg.get("mirrorMaxKBps") or 0)
+        except (TypeError, ValueError):
+            kbps = 0.0
+        return max(0.0, kbps) * 1024.0
+
+    def _mirror_wait_quiet(self, name):
+        """During a show, don't start an upload in the first seconds of a
+        track, while fppd is opening it (upstream issue #2's stutter)."""
+        while self._playlist_active and not self._shutdown.is_set() and \
+                name not in self._urgent and \
+                time.time() - self._last_track_start < self.PUSH_AHEAD_DELAY_S:
+            self._shutdown.wait(0.2)
+
+    def _mirror_check_triggers(self):
+        """Reconcile-tick hook: re-check on a picker change or a Sync Now
+        request from the settings page."""
+        sig = self.cfg.get("mirrorPlaylists", "")
+        if sig != self._mirror_cfg_sig:
+            if self._mirror_cfg_sig is not None:
+                self._mirror_kick.set()
+            self._mirror_cfg_sig = sig
+        if os.path.exists(self.MIRROR_REQUEST_PATH):
+            try:
+                os.unlink(self.MIRROR_REQUEST_PATH)
+            except OSError:
+                pass
+            self._mirror_kick.set()
+
+    def _mirror_loop(self):
+        while not self._shutdown.is_set():
+            self._mirror_kick.wait(self.MIRROR_PERIOD_S)
+            self._mirror_kick.clear()
+            if self._shutdown.is_set():
+                break
+            try:
+                cfg = load_settings()
+                if configured(cfg):
+                    self._mirror_sync(cfg)
+            except Exception as e:
+                LOG.warning("mirror check failed: %s", e)
+
+    def _mirror_sync(self, cfg):
+        lists = mirror_playlists(cfg)
+        if not lists and not self._mirror:
+            self._mirror_status = None
+            return
+        want, fetch_failed = [], []
+        for pl in lists:
+            names = [n for _t, n in fpp_playlist_entries(pl) if n]
+            if not names:
+                fetch_failed.append(pl)  # unreadable or empty: keep files
+            for n in names:
+                if n not in want:
+                    want.append(n)
+        # Upcoming songs of the playlist that just started go first.
+        prio = [n for n in self._mirror_priority if n in want]
+        self._mirror_priority = []
+        order = prio + [n for n in want if n not in prio]
+        self._mirror_want = set(want) | (
+            set(self._mirror) if fetch_failed else set())
+        t0 = time.time()
+        counts = {"ok": 0, "uploaded": 0, "missing": 0, "error": 0,
+                  "busy": 0}
+        problems = []
+        for name in order:
+            if self._shutdown.is_set() or not configured(load_settings()):
+                return
+            try:
+                state = self._mirror_one(cfg, name)
+            except Exception as e:
+                state = "error"
+                problems.append("%s: %s" % (name, e))
+                LOG.warning("mirror %s failed: %s", name, e)
+            if state == "missing":
+                problems.append("%s: not found under music/ or videos/"
+                                % name)
+            counts[state] = counts.get(state, 0) + 1
+        if not fetch_failed:
+            # Playlists changed: songs no longer in any picked playlist
+            # leave the server (unless the room is using them right now —
+            # the normal eviction then deletes them).
+            with self._mirror_lock:
+                gone = [n for n in self._mirror if n not in self._mirror_want]
+            room = set(self._pushed)
+            for n in gone:
+                with self._mirror_lock:
+                    rec = self._mirror.pop(n, None)
+                if rec and n not in room:
+                    self._delete_media_files([rec["stored"]])
+            if gone:
+                self._save_mirror()
+        self._mirror_status = {
+            "playlists": lists,
+            "unreadable": fetch_failed,
+            "songs": len(order),
+            "ready": counts["ok"] + counts["uploaded"],
+            "uploaded": counts["uploaded"],
+            "missing": counts["missing"],
+            "errors": counts["error"],
+            "problems": problems[:20],
+            "checkedAt": time.time(),
+        }
+        LOG.info("mirror check: %d/%d songs on the server (%d uploaded, "
+                 "%d missing, %d errors) in %.1fs%s",
+                 self._mirror_status["ready"], len(order), counts["uploaded"],
+                 counts["missing"], counts["error"], time.time() - t0,
+                 (" — could not read playlist(s): %s"
+                  % ", ".join(fetch_failed)) if fetch_failed else "")
+
+    def _mirror_one(self, cfg, name):
+        path, sub = find_media_file(name)
+        if not path:
+            return "missing"
+        rec = self._mirror_fresh(name, path)
+        if rec and self._mirror_on_server(rec):
+            return "ok"
+        # Upload (new, changed locally, or gone from the server). Share
+        # ensure_source()'s per-file marker so the two never PUT the same
+        # file at once; if a song start is already uploading it, let it.
+        with self._push_lock:
+            busy = name in self._pushing
+            if not busy:
+                done = threading.Event()
+                self._pushing[name] = done
+        if busy:
+            return "busy"
+        try:
+            self._mirror_wait_quiet(name)
+            upload = self._video_audio(path) if sub == "videos" else path
+            LOG.info("mirror: uploading %s", name)
+            url = ingest_put(_module_http, cfg, upload,
+                             os.path.basename(upload),
+                             rate_fn=lambda: self._mirror_rate(name, cfg))
+            self._mirror_record(name, path, upload, url)
+            if self._pushed.get(name) not in (None, url):
+                self._pushed[name] = url
+            return "uploaded"
+        finally:
+            done.set()
+            with self._push_lock:
+                self._pushing.pop(name, None)
+
     # -- fppd events ------------------------------------------------------
 
     def handle_event(self, ev):
@@ -2094,6 +2438,9 @@ class FalconBeatDaemon:
                 entries = fpp_playlist_entries(pl)
                 names = [n for _t, n in entries if n]
             self._set_queue(entries)
+            # Start of a playlist: re-check the mirror, upcoming songs first.
+            self._mirror_priority = list(names)
+            self._mirror_kick.set()
             LOG.info("playlist queue: %d entries%s", len(names),
                      "" if names else " (keys: %s) — lookahead disabled"
                      % ",".join(sorted(data.keys())))
@@ -2179,10 +2526,11 @@ class FalconBeatDaemon:
             self._registered.difference_update(urls)
         if names:
             # The stored filename comes from the URL, not the media name —
-            # a video entry uploads as its extracted-audio file.
-            self._delete_media_files(
-                [urllib.parse.unquote(u.rsplit("/", 1)[-1]) for u in urls]
-            )
+            # a video entry uploads as its extracted-audio file. Mirrored
+            # files leave the room but stay on the server for next time.
+            keep = self._mirror_kept_files()
+            files = [urllib.parse.unquote(u.rsplit("/", 1)[-1]) for u in urls]
+            self._delete_media_files([f for f in files if f not in keep])
 
     def _delete_media_files(self, names):
         """DELETE evicted files via ingest. Failures go to
@@ -2415,6 +2763,7 @@ class FalconBeatDaemon:
                 self.session.listener_count if self.session else 0
             ),
             "nowPlaying": self._np_doc,
+            "mirror": self._mirror_status,
         }
         try:
             sig = json.dumps(state, sort_keys=True)
@@ -2481,6 +2830,8 @@ class FalconBeatDaemon:
         threading.Thread(target=state_writer, daemon=True).start()
         threading.Thread(target=self._nowplaying_heartbeat, daemon=True).start()
         threading.Thread(target=self._reconcile_loop, daemon=True).start()
+        threading.Thread(target=self._mirror_loop, daemon=True).start()
+        self._mirror_kick.set()  # first check right after start
 
         try:
             self._serve_control(srv)

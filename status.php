@@ -59,6 +59,21 @@ function fb_h($s) { return htmlspecialchars((string)$s); }
 <tr><td><b>Audio source</b></td><td><code><?php echo fb_h($state['currentSource'] ?: '—'); ?></code></td></tr>
 <tr><td><b>Pushed tracks</b></td><td><?php echo count($state['pushed']); ?></td></tr>
 <tr><td><b>Registered on room</b></td><td><?php echo count($state['registered']); ?></td></tr>
+<?php if (!empty($state['mirror']) && is_array($state['mirror'])):
+    $m = $state['mirror']; ?>
+<tr><td><b>Playlist mirror</b></td><td>
+    <?php echo fb_h($m['ready'] . ' of ' . $m['songs'] . ' songs on the server'); ?>
+    <?php if (!empty($m['missing'])) echo ' — <span class="text-danger">' . fb_h($m['missing']) . ' missing locally</span>'; ?>
+    <?php if (!empty($m['errors'])) echo ' — <span class="text-danger">' . fb_h($m['errors']) . ' failed</span>'; ?>
+    <?php if (!empty($m['checkedAt'])): ?>
+        <small class="text-muted">checked <?php echo fb_h(date('Y-m-d H:i:s', (int)$m['checkedAt'])); ?></small>
+    <?php endif; ?>
+    <?php if (!empty($m['problems'])): ?>
+        <ul style="margin:0.3rem 0 0 1rem;"><?php foreach ($m['problems'] as $p): ?>
+            <li><small><?php echo fb_h($p); ?></small></li><?php endforeach; ?></ul>
+    <?php endif; ?>
+</td></tr>
+<?php endif; ?>
 <tr><td><b>Last update</b></td><td><?php echo fb_h(date('Y-m-d H:i:s', (int)$state['time'])); ?></td></tr>
 <?php else: ?>
 <tr><td colspan="2"><em>No daemon status file yet — start FPPD or reload the plugin.</em></td></tr>

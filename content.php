@@ -35,7 +35,38 @@ $secretKeys = array('falconbeatToken');
 
 // Multiline show fields rendered as custom textarea rows (no declarative
 // textarea type) — saved into the same plugin.* file with \n escapes.
-$textKeys = array('showDescription', 'showLinks');
+$textKeys = array('showDescription', 'showLinks', 'mirrorPlaylists');
+
+// Playlist mirroring: the picker lists FPP's playlists; the checked names
+// save as one \n-escaped mirrorPlaylists value through the same endpoint.
+function fb_plugindata_dir() {
+    global $settings, $pluginName;
+    $dir = isset($settings['mediaDirectory']) ? $settings['mediaDirectory'] : '/home/fpp/media';
+    return $dir . '/plugindata/' . $pluginName;
+}
+
+function fb_playlist_names() {
+    global $settings;
+    $dir = isset($settings['playlistDirectory']) ? $settings['playlistDirectory']
+        : ((isset($settings['mediaDirectory']) ? $settings['mediaDirectory'] : '/home/fpp/media') . '/playlists');
+    $names = array();
+    $files = glob($dir . '/*.json');
+    if (is_array($files))
+        foreach ($files as $f) $names[] = basename($f, '.json');
+    natcasesort($names);
+    return array_values($names);
+}
+
+// "Sync now": the daemon picks up this request file on its next status
+// tick (≤30 s idle, ≤3 s during a show).
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['fb_mirror_sync'])) {
+    $dir = fb_plugindata_dir();
+    if (!is_dir($dir)) @mkdir($dir, 0755, true);
+    $ok = @file_put_contents($dir . '/mirror.request', (string)time()) !== false;
+    if (!headers_sent()) header('Content-Type: application/json');
+    echo json_encode(array('ok' => $ok));
+    exit;
+}
 
 function fb_secrets_path() {
     global $settings, $pluginName;
@@ -337,6 +368,54 @@ PrintSettingGroup('FalconBeatShow', '', '', 1, $pluginName);
     </div>
 </div>
 <?php
+$fbMirrorPicked = array_filter(array_map('trim', explode("\n", fb_multiline('mirrorPlaylists'))));
+$fbMirrorState = null;
+$fbStateFile = fb_plugindata_dir() . '/status.json';
+if (is_readable($fbStateFile)) {
+    $fbSt = json_decode(file_get_contents($fbStateFile), true);
+    if (is_array($fbSt) && !empty($fbSt['mirror'])) $fbMirrorState = $fbSt['mirror'];
+}
+?>
+<h3 style="margin-top:1.5rem;">Playlist mirror</h3>
+<div class="row">
+    <div class="col-md-3 col-lg-2"><b>Keep on the server</b>
+        <div class="text-muted" style="font-size:0.85em;">Every song in the
+        checked playlists is uploaded ahead of time and updated when the file
+        changes, so it starts on phones without waiting for an upload. Check
+        your Remote Falcon request playlist too. Songs from other playlists
+        still upload when they start.</div>
+    </div>
+    <div class="col-md-9 col-lg-10" id="fbMirrorList">
+        <?php $fbAll = fb_playlist_names();
+        foreach (array_unique(array_merge($fbAll, $fbMirrorPicked)) as $pl):
+            $missing = !in_array($pl, $fbAll); ?>
+        <label style="display:block;font-weight:normal;">
+            <input type="checkbox" class="fbMirrorPl" value="<?php echo htmlspecialchars($pl); ?>"
+                <?php echo in_array($pl, $fbMirrorPicked) ? 'checked' : ''; ?>
+                onchange="fbSaveMirror()">
+            <?php echo htmlspecialchars($pl); ?>
+            <?php if ($missing): ?><small class="text-danger">(playlist not found)</small><?php endif; ?>
+        </label>
+        <?php endforeach; ?>
+        <?php if (!$fbAll): ?><em class="text-muted">No playlists found.</em><?php endif; ?>
+        <div style="margin-top:0.5rem;">
+            <button type="button" class="buttons" onclick="fbMirrorSync(this)">Check / sync now</button>
+            <small class="text-muted" id="fbMirrorStatus"><?php
+            if ($fbMirrorState) {
+                echo htmlspecialchars($fbMirrorState['ready'] . ' of ' . $fbMirrorState['songs']
+                    . ' songs on the server');
+                if (!empty($fbMirrorState['missing'])) echo htmlspecialchars(', ' . $fbMirrorState['missing'] . ' missing locally');
+                if (!empty($fbMirrorState['errors'])) echo htmlspecialchars(', ' . $fbMirrorState['errors'] . ' failed');
+                if (!empty($fbMirrorState['checkedAt']))
+                    echo htmlspecialchars(' — checked ' . date('Y-m-d H:i', (int)$fbMirrorState['checkedAt']));
+                echo ' (details on Status &rarr; FalconBeat Status)';
+            } else {
+                echo 'Not checked yet.';
+            } ?></small>
+        </div>
+    </div>
+</div>
+<?php
 PrintSettingGroup('FalconBeatAdvanced', '', '', 1, $pluginName);
 ?>
 </div>
@@ -366,6 +445,27 @@ function fbSaveSetting(key, el) {
         .then(function (r) { return r.json(); })
         .then(function (d) {
             if (window.$ && $.jGrowl) $.jGrowl(d.ok ? key + ' saved' : 'Save failed');
+        });
+}
+// Playlist mirror picker: checked names save as one newline-separated value.
+function fbSaveMirror() {
+    var names = [];
+    document.querySelectorAll('#fbMirrorList .fbMirrorPl').forEach(function (cb) {
+        if (cb.checked) names.push(cb.value);
+    });
+    fbSaveSetting('mirrorPlaylists', { value: names.join('\n') });
+}
+function fbMirrorSync(btn) {
+    var fd = new FormData();
+    fd.append('fb_mirror_sync', '1');
+    btn.disabled = true;
+    fetch(location.pathname + location.search, { method: 'POST', body: fd })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+            btn.disabled = false;
+            if (window.$ && $.jGrowl) $.jGrowl(d.ok
+                ? 'Mirror check requested — starts within 30 s; see the Status page'
+                : 'Could not request a mirror check');
         });
 }
 <?php foreach ($secretKeys as $sk): if (fb_secret_get($sk) !== null): ?>
