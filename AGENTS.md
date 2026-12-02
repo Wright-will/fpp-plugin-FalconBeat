@@ -106,10 +106,28 @@ writes — never a query string (proxy access logs would capture it).
   its armed start so a stale schedule never fires into the gap. ~0.9s
   after each PLAY (and re-armed ~0.5s after a kept pre-schedule fires) a
   verify pass compares device-vs-fppd position (`milliseconds_elapsed`);
-  a >0.3s miss sends ONE corrective pos-anchored PLAY — and for armed
-  starts the error also refines `_extra_gap`. Old server: every PLAY is
+  a >0.12s miss (`VERIFY_ERR_S`) sends ONE corrective pos-anchored PLAY.
+  Old server: every PLAY is
   `pos + predicted delay` at `now + delay` — devices land a
   schedule-delay late but on the right beat; no gating of FPP, ever.
+- FPP 10 position-0 hold (upstream issue #2): fppd reports position 0
+  until its GStreamer/PipeWire sink has really started (1.2-1.8s after
+  the media callback on a BeagleBone). A reading below
+  `MEDIA_CLOCK_MIN_S` means "not started", never "starting now":
+  `_play()` then aims pos-0 at `t_ev + _start_lag[first|handoff]`
+  (learned callback→audio latency, seeded `PREP_DELAY_S`) instead of
+  extrapolating from 0, and `_verify_start()` re-checks every 0.1s (≤6s)
+  until the clock runs before judging or correcting. Each verify measures
+  the real audio start (`t_pos - pos2`) and learns `_start_lag` (first
+  measurement replaces the seed, then 50/50 average) and, on handoffs, the
+  entry-end→audio gap `_extra_gap` from the predicted boundary — whether or
+  not an armed start stood. Nothing is pre-scheduled until one handoff
+  has been measured (a url-less `_presched` just records the boundary).
+  Learned values persist in `plugindata/.../timing.json` (bounds-checked
+  on load; delete the file to re-learn). The outgoing track is cut at
+  `callback + PREP_DELAY_S`, and the lookahead upload starts
+  `PUSH_AHEAD_DELAY_S` (5s) into a track so it doesn't compete with fppd
+  opening it.
 - Server load-coordination clock starts at PLAY: it waits ≤3s for client
   AUDIO_SOURCE_LOADED ACKs, then schedules regardless. Devices fetch audio
   over WAN — a freshly registered URL may not fit in 3s → they SYNC in
@@ -240,4 +258,4 @@ plugin.* is used until the settings page migrates it. Daemon re-reads them
 per event — no restart needed. Plugin log:
 `logs/plugin-fpp-plugin-FalconBeat.log` (FPP rotates; keep exactly this name).
 Daemon runtime state: `plugindata/fpp-plugin-FalconBeat/{falconbeatd.sock,
-falconbeatd.pid,falconbeatd.lock,status.json,audio/}`.
+falconbeatd.pid,falconbeatd.lock,status.json,timing.json,audio/}`.

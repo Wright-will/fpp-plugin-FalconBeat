@@ -226,7 +226,7 @@ class Sim(object):
     """One daemon wired to fakes. Use as a context manager."""
 
     def __init__(self, put_delay=0.0, settings=None, reconcile=False,
-                 fast=True):
+                 fast=True, keep_data=False):
         self.log = EventLog()
         self.ingest = FakeIngest(self.log, put_delay=put_delay)
         self.fpp = FakeFpp()
@@ -237,6 +237,7 @@ class Sim(object):
         self.settings.update(settings or {})
         self.reconcile = reconcile
         self.fast = fast
+        self.keep_data = keep_data  # True: simulate a daemon restart
         self._saved = {}
 
     # -- wiring -----------------------------------------------------------
@@ -246,7 +247,8 @@ class Sim(object):
 
     def __enter__(self):
         # fresh plugindata per sim (status.json, persisted timing, ...)
-        shutil.rmtree(fb.DATADIR, ignore_errors=True)
+        if not self.keep_data:
+            shutil.rmtree(fb.DATADIR, ignore_errors=True)
         os.makedirs(fb.DATADIR, exist_ok=True)
         with open(fb.SETTINGS_PATH, "w") as f:
             for k, v in self.settings.items():
@@ -264,6 +266,8 @@ class Sim(object):
         self.daemon = fb.FalconBeatDaemon()
         if self.fast:
             self.daemon.RECONCILE_PERIOD_S = 0.1
+            # Scaled-down lookahead delay (real: 5 s into the track).
+            self.daemon.PUSH_AHEAD_DELAY_S = 0.1
         if self.reconcile:
             threading.Thread(target=self.daemon._reconcile_loop,
                              daemon=True).start()
@@ -298,6 +302,10 @@ class Sim(object):
             self.fpp.durations.setdefault(m, 10.0)
 
     def playlist_start(self, name, repeat=False):
+        # fppd reports "playing" from the moment a playlist starts; an idle
+        # status here would make the reconciler tear the playlist down.
+        with self.fpp.lock:
+            self.fpp.status_name = "playing"
         return self.daemon.handle_event({
             "cb_type": "playlist",
             "data": {"Action": "start", "name": name,
@@ -317,6 +325,18 @@ class Sim(object):
                      "Sequence": os.path.splitext(name)[0] + ".fseq"},
         })
         return t_cb, ok
+
+    def media_async(self, name, lag=0.0, t_cb=None):
+        """Like media(), but returns at once — fppd never waits for the
+        plugin, so a playlist driver must not either."""
+        t_cb = self.fpp.start_track(name, lag, t_cb)
+        self.fpp.durations.setdefault(name, 10.0)
+        threading.Thread(target=self.daemon.handle_event, args=({
+            "cb_type": "media", "ts": t_cb,
+            "data": {"type": "both", "Media": name,
+                     "Sequence": os.path.splitext(name)[0] + ".fseq"},
+        },), daemon=True).start()
+        return t_cb
 
     def wait_idle(self, seconds):
         time.sleep(seconds)

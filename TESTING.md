@@ -36,6 +36,23 @@ stderr).
 | Test file | Covers |
 |---|---|
 | `tests/test_uploads.py` | Upstream issue #1: sequence started on its own, Remote Falcon request that is not the queue's next entry, a lookahead upload racing a request, playlist start window not re-uploaded, eviction still keeps only {current, next}. |
+| `tests/test_start_timing.py` | Upstream issue #2 (FPP 10 holds position 0 for 1.2-1.8 s): first track, full playlist loop with per-song latency jitter and the reconciler running, Remote Falcon request mid-playlist, Sync Offset direction, persisted timing after a restart, corrupt timing file ignored. Takes about 80 s. |
+
+`FALCONBEAT_TEST_REPORT=1` prints a per-track table for the timing tests
+("ahead" = how much earlier than fppd's audio a phone starts the track).
+Simulated results at the time of writing, same scenario, old vs new code:
+
+| | old code | this code |
+|---|---|---|
+| single start, 1.6 s hold | 684 ms early after its correction | 3 ms |
+| 6-song loop, final | 0-794 ms early, varies per song | within ±90 ms (the lag jitter) |
+| corrections after the 2nd song | 2 of 4 songs | none |
+
+The first song after a fresh install and the first handoff each still get
+one audible correction while the latencies are learned; after that they
+come from `plugindata/fpp-plugin-FalconBeat/timing.json`, so an FPP restart
+does not repeat it. Delete that file to make the plugin re-learn (for
+example after changing audio hardware or FPP version).
 
 To see a test fail on old code: `git stash -- falconbeatd.py`, run the
 suite, then `git stash pop`.
