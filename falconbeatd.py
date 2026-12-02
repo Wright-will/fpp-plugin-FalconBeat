@@ -1762,7 +1762,20 @@ class FalconBeatDaemon:
         self._set_nowplaying(doc)
 
         session = self._connect()
-        url = self.ensure_source(media_name)
+        try:
+            url = self.ensure_source(media_name)
+        except Exception:
+            # Nothing to play for this entry (e.g. an internet-radio
+            # stream on the FM side, a missing file): park listeners and
+            # show off air instead of leaving the previous song running
+            # under a "now playing" for audio they'll never get.
+            self._pause()
+            # _pause() returns early when nothing was playing — the
+            # "now playing" pushed above must still be withdrawn.
+            self._set_nowplaying({"playing": False, "updatedAtMs": epoch_ms()})
+            # The reconciler would otherwise retry this every tick.
+            self._failed_media[media_name] = epoch_ms()
+            raise
         pos, _playing = fpp_position_seconds()
         t_sample = time.time()
         t_ev = event_ts or t_sample

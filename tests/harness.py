@@ -255,6 +255,7 @@ class Sim(object):
         self.fast = fast
         self.keep_data = keep_data  # True: simulate a daemon restart
         self._saved = {}
+        self.absent = set()  # media names with no local file (streams etc.)
 
     # -- wiring -----------------------------------------------------------
     def _patch(self, name, value):
@@ -317,7 +318,7 @@ class Sim(object):
         return self.daemon._mirror_status
 
     def _find_media_file(self, name):
-        if not name or os.path.basename(name) != name:
+        if not name or os.path.basename(name) != name or name in self.absent:
             return None, None
         path = os.path.join(fb.MEDIADIR, "music", name)
         if not os.path.exists(path):
@@ -360,6 +361,20 @@ class Sim(object):
                      "Sequence": os.path.splitext(name)[0] + ".fseq"},
         })
         return t_cb, ok
+
+    def sequence_only(self, seq):
+        """fppd starts a sequence with no audio (an animation, or a
+        script/stream entry): status playing, no current_song."""
+        with self.fpp.lock:
+            self.fpp.status_name = "playing"
+            self.fpp.song = ""
+            self.fpp.sequence = seq
+            self.fpp.t_cb = time.time()
+            self.fpp.audio_start = self.fpp.t_cb
+        return self.daemon.handle_event({
+            "cb_type": "media", "ts": self.fpp.t_cb,
+            "data": {"type": "sequence", "Sequence": seq, "Media": ""},
+        })
 
     def media_async(self, name, lag=0.0, t_cb=None):
         """Like media(), but returns at once — fppd never waits for the

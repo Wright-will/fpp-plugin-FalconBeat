@@ -40,6 +40,8 @@ stderr).
 
 | `tests/test_mirror.py` | Playlist mirror: picked playlists uploaded once (shared songs once), unpicked not; a mirrored song plays with no upload and stays on the server after eviction/stop; unmirrored request still uploads on demand and is deleted after; a locally changed song is re-uploaded (by the check or at song start); server lost its files; unpicking removes songs; an unreadable playlist deletes nothing; missing file reported; no upload in a track's first seconds; speed cap during a show; a starting song lifts the cap on its own upload; manifest survives restart. |
 
+| `tests/test_show_cases.py` | Skip mid-song; a sequence-only animation between songs (phones paused, nothing armed into the gap); an overnight entry whose audio can't be uploaded, e.g. internet radio (no crash, no retry storm, phones paused, page off air, show resumes next morning); radio started by a script entry (fppd playing with no song). |
+
 `FALCONBEAT_TEST_REPORT=1` prints a per-track table for the timing tests
 ("ahead" = how much earlier than fppd's audio a phone starts the track).
 Simulated results at the time of writing, same scenario, old vs new code:
@@ -102,6 +104,11 @@ Run with the FM radio on (91.5) and at least one phone on the listener page.
 - [ ] **FPP restart**: the first songs after it do not each get an audible
       correction (log: count `sent corrective PLAY` lines).
 - [ ] **Sync Offset semantics**: a positive value makes phones play later.
+- [ ] **Animation (no audio)** entry: phones pause and the page shows off
+      air during it, then the next song starts normally.
+- [ ] **Overnight radio**: phones go off air within a few seconds, the
+      plugin log shows one `PLAY ... failed` line (not one per tick), and
+      the next show starts normally.
 - [ ] **Playlist mirror**: tick `2024 - Main` and `Falcon` under Playlist
       mirror, press *Check / sync now*, and watch Status → FalconBeat
       Status reach "N of N songs on the server" (log: `mirror check:`).
