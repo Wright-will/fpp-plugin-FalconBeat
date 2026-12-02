@@ -27,7 +27,8 @@
             "level": 1,
             "settings": [
                 "nudgeMs",
-                "disconnectGraceSec"
+                "disconnectGraceSec",
+                "mirrorMaxKBps"
             ]
         }
     },
@@ -182,6 +183,20 @@
             "step": 1,
             "default": "5",
             "suffix": "s"
+        },
+        "mirrorMaxKBps": {
+            "name": "mirrorMaxKBps",
+            "description": "Mirror upload cap",
+            "tip": "Speed cap for background playlist-mirror uploads while a show is playing (none while idle, and lifted for a song that is starting). 0 = no cap.",
+            "restart": 0,
+            "reboot": 0,
+            "level": 1,
+            "type": "number",
+            "min": 0,
+            "max": 100000,
+            "step": 100,
+            "default": "1500",
+            "suffix": "KB/s"
         }
     }
 }

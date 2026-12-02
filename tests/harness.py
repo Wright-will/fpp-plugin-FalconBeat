@@ -94,8 +94,17 @@ class FakeIngest(object):
     def __init__(self, log, put_delay=0.0):
         self.log = log
         self.files = set()
+        self.sizes = {}         # name -> stored byte count (for HEAD)
         self.put_delay = put_delay
         self.configs = {}
+
+    def http_head(self, url, timeout=5):
+        name = urllib.parse.unquote(
+            urllib.parse.urlsplit(url).path[len("/media/"):])
+        self.log.add("HEAD", name=name)
+        if name in self.files:
+            return 200, self.sizes.get(name)
+        return 404, None
 
     def http_request(self, method, url, body=None, headers=None, timeout=15):
         path = urllib.parse.urlsplit(url).path
@@ -103,12 +112,19 @@ class FakeIngest(object):
         assert auth.startswith("Bearer "), "write without Bearer: %s" % url
         if path.startswith("/media/") and method == "PUT":
             name = urllib.parse.unquote(path[len("/media/"):])
+            t0 = time.time()
+            size = 0
             if hasattr(body, "read"):
-                body.read()
+                while True:  # stream it like http.client does
+                    chunk = body.read(8192)
+                    if not chunk:
+                        break
+                    size += len(chunk)
             if self.put_delay:
                 time.sleep(self.put_delay)
             self.files.add(name)
-            self.log.add("PUT", name=name)
+            self.sizes[name] = size
+            self.log.add("PUT", name=name, size=size, started=t0)
             return 200, json.dumps({"stored": name}).encode()
         if path.startswith("/media/") and method == "DELETE":
             name = urllib.parse.unquote(path[len("/media/"):])
@@ -259,6 +275,7 @@ class Sim(object):
                     make_session_class(self.log, self.ingest))
         self._patch("fpp_status", self.fpp.status)
         self._patch("fpp_system_info", lambda: {})
+        self._patch("http_head", self.ingest.http_head)
         self._patch("fpp_media_duration_seconds", self.fpp.media_duration)
         self._patch("fpp_sequence_duration_seconds", lambda n: None)
         self._patch("fpp_playlist_entries", self.fpp.playlist_entries)
@@ -280,6 +297,24 @@ class Sim(object):
         for name, value in self._saved.items():
             setattr(fb, name, value)
         return False
+
+    def write_media(self, name, size=64, sub="music"):
+        """Create/replace a local media file (a new size = a new version;
+        the mtime moves too)."""
+        path = os.path.join(fb.MEDIADIR, sub, name)
+        with open(path, "wb") as f:
+            f.write(b"x" * size)
+        st = os.stat(path)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1000000))
+        return path
+
+    def mirror_now(self):
+        """Run one mirror check synchronously (the daemon's thread would
+        do this on start / playlist start / every 15 min)."""
+        cfg = fb.load_settings()
+        self.daemon.cfg = cfg
+        self.daemon._mirror_sync(cfg)
+        return self.daemon._mirror_status
 
     def _find_media_file(self, name):
         if not name or os.path.basename(name) != name:

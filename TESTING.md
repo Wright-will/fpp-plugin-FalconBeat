@@ -38,6 +38,8 @@ stderr).
 | `tests/test_uploads.py` | Upstream issue #1: sequence started on its own, Remote Falcon request that is not the queue's next entry, a lookahead upload racing a request, playlist start window not re-uploaded, eviction still keeps only {current, next}. |
 | `tests/test_start_timing.py` | Upstream issue #2 (FPP 10 holds position 0 for 1.2-1.8 s): first track, full playlist loop with per-song latency jitter and the reconciler running, Remote Falcon request mid-playlist, Sync Offset direction, persisted timing after a restart, corrupt timing file ignored. Takes about 80 s. |
 
+| `tests/test_mirror.py` | Playlist mirror: picked playlists uploaded once (shared songs once), unpicked not; a mirrored song plays with no upload and stays on the server after eviction/stop; unmirrored request still uploads on demand and is deleted after; a locally changed song is re-uploaded (by the check or at song start); server lost its files; unpicking removes songs; an unreadable playlist deletes nothing; missing file reported; no upload in a track's first seconds; speed cap during a show; a starting song lifts the cap on its own upload; manifest survives restart. |
+
 `FALCONBEAT_TEST_REPORT=1` prints a per-track table for the timing tests
 ("ahead" = how much earlier than fppd's audio a phone starts the track).
 Simulated results at the time of writing, same scenario, old vs new code:
@@ -100,3 +102,13 @@ Run with the FM radio on (91.5) and at least one phone on the listener page.
 - [ ] **FPP restart**: the first songs after it do not each get an audible
       correction (log: count `sent corrective PLAY` lines).
 - [ ] **Sync Offset semantics**: a positive value makes phones play later.
+- [ ] **Playlist mirror**: tick `2024 - Main` and `Falcon` under Playlist
+      mirror, press *Check / sync now*, and watch Status → FalconBeat
+      Status reach "N of N songs on the server" (log: `mirror check:`).
+      Then during the show the log says `using mirrored /media/...`
+      instead of `pushing ... -> ingest` for those songs.
+- [ ] **Mirror update**: re-save one song's audio file on the Pi, press
+      *Check / sync now*; only that song is uploaded again.
+- [ ] **No stutter**: with the mirror uploading during a show, FPP's own
+      FM audio doesn't stutter at track starts (lower *Mirror upload cap*
+      under Advanced if it does).
